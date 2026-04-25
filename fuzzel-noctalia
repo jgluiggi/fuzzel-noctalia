@@ -1,1 +1,313 @@
-fuzzel-noctalia
+#!/usr/bin/env python3
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+XDG_CACHE_HOME = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
+
+CACHE_DIR = os.path.join(XDG_CACHE_HOME, "fuzzel-noctalia")
+SCHEMES_DIR = os.path.join(CACHE_DIR, "schemes")
+INDEX_PATH = os.path.join(CACHE_DIR, "schemes-index.json")
+OUT_PATH = os.path.join(CACHE_DIR, "noctalia-colors.ini")
+DEBUG_PATH = os.path.join(CACHE_DIR, "debug.json")
+LAST_NOCTALIA_PATH = os.path.join(CACHE_DIR, "last-noctalia-palette.json")
+LOCAL_SCHEMES_ROOT = "/etc/xdg/quickshell/noctalia-shell/Assets/ColorScheme"
+
+GTK_CANDIDATES = [
+    os.path.join(XDG_CONFIG_HOME, "gtk-4.0", "gtk.css"),
+    os.path.join(XDG_CONFIG_HOME, "gtk-3.0", "gtk.css"),
+]
+
+COLOR_RE = re.compile(r"@define-color\s+([a-zA-Z0-9_\-]+)\s+(#[0-9a-fA-F]{6,8}|@[a-zA-Z0-9_\-]+)\s*;")
+
+
+def normalize_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def read_json(path: str):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_json(path: str, obj) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+
+
+def http_get_json(url: str):
+    req = Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "fuzzel-noctalia"})
+    with urlopen(req, timeout=5) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def http_get_text(url: str) -> str:
+    req = Request(url, headers={"User-Agent": "fuzzel-noctalia"})
+    with urlopen(req, timeout=5) as r:
+        return r.read().decode("utf-8")
+
+
+def get_noctalia_state():
+    out = subprocess.check_output(["qs", "-c", "noctalia-shell", "ipc", "call", "state", "all"], text=True)
+    return json.loads(out)
+
+
+def get_local_index() -> list[str]:
+    try:
+        if not os.path.isdir(LOCAL_SCHEMES_ROOT):
+            return []
+        names = []
+        for name in os.listdir(LOCAL_SCHEMES_ROOT):
+            full = os.path.join(LOCAL_SCHEMES_ROOT, name)
+            if os.path.isdir(full):
+                names.append(name)
+        return names
+    except Exception:
+        return []
+
+
+def get_index() -> list[str]:
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    now = int(time.time())
+    if os.path.exists(INDEX_PATH):
+        try:
+            idx = read_json(INDEX_PATH)
+            if now - int(idx.get("timestamp", 0)) < 86400 and isinstance(idx.get("names"), list):
+                return [str(x) for x in idx["names"]]
+        except Exception:
+            pass
+
+    data = http_get_json("https://api.github.com/repos/noctalia-dev/noctalia-colorschemes/contents?ref=main")
+    names = [x["name"] for x in data if isinstance(x, dict) and x.get("type") == "dir" and x.get("name") != ".github"]
+    write_json(INDEX_PATH, {"timestamp": now, "names": names})
+    return names
+
+
+def resolve_scheme_folder(wanted: str, available: list[str]) -> str | None:
+    wn = normalize_name(wanted)
+    if not wn:
+        return None
+
+    # exact normalized match
+    for name in available:
+        if normalize_name(name) == wn:
+            return name
+
+    # prefix/contains fallback (handles e.g. "Tokyo Night" -> "Tokyo Night Moon")
+    for name in available:
+        nn = normalize_name(name)
+        if nn.startswith(wn) or wn.startswith(nn) or wn in nn:
+            return name
+
+    return None
+
+
+def fetch_local_scheme_json(folder: str) -> dict:
+    folder_path = os.path.join(LOCAL_SCHEMES_ROOT, folder)
+    if not os.path.isdir(folder_path):
+        raise FileNotFoundError(folder_path)
+
+    candidates = [
+        os.path.join(folder_path, f"{folder}.json"),
+        os.path.join(folder_path, f"{folder.replace(' ', '-')}.json"),
+    ]
+    candidates.extend(
+        os.path.join(folder_path, x)
+        for x in os.listdir(folder_path)
+        if x.endswith(".json")
+    )
+
+    for p in candidates:
+        if os.path.isfile(p):
+            return read_json(p)
+
+    raise FileNotFoundError(f"No JSON scheme in {folder_path}")
+
+
+def fetch_scheme_json(folder: str) -> dict:
+    os.makedirs(SCHEMES_DIR, exist_ok=True)
+    cache_file = os.path.join(SCHEMES_DIR, f"{normalize_name(folder)}.json")
+
+    if os.path.exists(cache_file):
+        try:
+            return read_json(cache_file)
+        except Exception:
+            pass
+
+    encoded = quote(folder, safe="")
+    raw_url = f"https://raw.githubusercontent.com/noctalia-dev/noctalia-colorschemes/main/{encoded}/{encoded}.json"
+    data = json.loads(http_get_text(raw_url))
+    write_json(cache_file, data)
+    return data
+
+
+def load_gtk_colors() -> dict[str, str]:
+    raw: dict[str, str] = {}
+    for path in GTK_CANDIDATES:
+        if not os.path.exists(path):
+            continue
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                m = COLOR_RE.search(line)
+                if m:
+                    raw[m.group(1)] = m.group(2)
+
+    resolved: dict[str, str] = {}
+
+    def resolve(name: str, depth: int = 0) -> str | None:
+        if depth > 8:
+            return None
+        v = raw.get(name)
+        if not v:
+            return None
+        if v.startswith("#"):
+            return v
+        if v.startswith("@"):
+            return resolve(v[1:], depth + 1)
+        return None
+
+    for key in raw:
+        val = resolve(key)
+        if val and val.startswith("#"):
+            resolved[key] = val
+
+    return resolved
+
+
+def pick_palette() -> tuple[dict[str, str], dict]:
+    debug = {"source": "gtk-fallback"}
+
+    try:
+        state = get_noctalia_state()
+        cs = state.get("settings", {}).get("colorSchemes", {})
+        use_wallpaper = bool(cs.get("useWallpaperColors", False))
+        dark_mode = bool(cs.get("darkMode", True))
+        preferred = str(cs.get("predefinedScheme", "")).strip()
+
+        debug.update({
+            "noctalia": {
+                "useWallpaperColors": use_wallpaper,
+                "darkMode": dark_mode,
+                "predefinedScheme": preferred,
+            }
+        })
+
+        if preferred and not use_wallpaper:
+            local_available = get_local_index()
+            local_folder = resolve_scheme_folder(preferred, local_available)
+
+            remote_folder = None
+            if local_folder:
+                folder = local_folder
+                scheme = fetch_local_scheme_json(local_folder)
+                debug["noctalia"]["resolvedFolder"] = folder
+                debug["noctalia"]["resolvedSource"] = "local"
+            else:
+                remote_available = get_index()
+                remote_folder = resolve_scheme_folder(preferred, remote_available)
+                folder = remote_folder
+                debug["noctalia"]["resolvedFolder"] = folder
+                debug["noctalia"]["resolvedSource"] = "remote" if remote_folder else None
+                scheme = fetch_scheme_json(remote_folder) if remote_folder else None
+
+            if scheme:
+                branch = "dark" if dark_mode else "light"
+                pal = scheme.get(branch, {})
+
+                m_surface = pal.get("mSurface")
+                m_on_surface = pal.get("mOnSurface")
+                m_primary = pal.get("mPrimary")
+
+                if all(isinstance(x, str) and x.startswith("#") for x in [m_surface, m_on_surface, m_primary]):
+                    resolved = {
+                        "window_bg_color": m_surface,
+                        "window_fg_color": m_on_surface,
+                        "accent_color": m_primary,
+                    }
+                    try:
+                        os.makedirs(CACHE_DIR, exist_ok=True)
+                        write_json(LAST_NOCTALIA_PATH, resolved)
+                    except Exception:
+                        pass
+                    debug["source"] = "noctalia-colorscheme"
+                    return resolved, debug
+    except Exception as e:
+        debug["error"] = str(e)
+
+    # If we cannot resolve the active Noctalia scheme, keep the last known
+    # Noctalia palette instead of jumping back to GTK colors.
+    try:
+        if os.path.exists(LAST_NOCTALIA_PATH):
+            last = read_json(LAST_NOCTALIA_PATH)
+            if all(k in last for k in ["window_bg_color", "window_fg_color", "accent_color"]):
+                debug["source"] = "noctalia-last-known"
+                return last, debug
+    except Exception as e:
+        debug["lastKnownError"] = str(e)
+
+    gtk = load_gtk_colors()
+    return gtk, debug
+
+
+def hex_with_alpha(hex_color: str, alpha: str) -> str:
+    c = hex_color.strip().lstrip("#")
+    if len(c) == 8:
+        c = c[:6]
+    if len(c) != 6:
+        raise ValueError(f"invalid color: {hex_color}")
+    return (c + alpha).lower()
+
+
+def write_fuzzel_colors(window_bg: str, window_fg: str, accent: str) -> None:
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    content = "\n".join(
+        [
+            "[colors]",
+            f"background={hex_with_alpha(window_bg, 'dd')}",
+            f"text={hex_with_alpha(window_fg, 'dd')}",
+            f"prompt={hex_with_alpha(accent, 'ff')}",
+            f"placeholder={hex_with_alpha(window_fg, '99')}",
+            f"input={hex_with_alpha(window_fg, 'ff')}",
+            f"match={hex_with_alpha(accent, 'ff')}",
+            f"selection={hex_with_alpha(accent, '87')}",
+            f"selection-text={hex_with_alpha(window_fg, 'ff')}",
+            f"selection-match={hex_with_alpha(accent, 'ff')}",
+            f"counter={hex_with_alpha(window_fg, '99')}",
+            f"border={hex_with_alpha(accent, '77')}",
+            "",
+        ]
+    )
+    with open(OUT_PATH, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def main() -> int:
+    colors, debug = pick_palette()
+
+    window_bg = colors.get("window_bg_color", "#171211")
+    window_fg = colors.get("window_fg_color", "#ece0dd")
+    accent = colors.get("accent_color", "#fcb6a2")
+
+    write_fuzzel_colors(window_bg, window_fg, accent)
+
+    debug.update({
+        "resolved": {
+            "window_bg_color": window_bg,
+            "window_fg_color": window_fg,
+            "accent_color": accent,
+        },
+        "timestamp": int(time.time()),
+    })
+    write_json(DEBUG_PATH, debug)
+
+    os.execvp("fuzzel", ["fuzzel", *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
